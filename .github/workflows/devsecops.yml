@@ -8,8 +8,9 @@ on:
   workflow_dispatch:
 
 jobs:
-  security-scans:
-    name: Análisis de Seguridad y Quality Gates
+  # 1. SAST - Semgrep (Quality Gate BLOQUEANTE)
+  sast-semgrep:
+    name: SAST - Semgrep (Quality Gate Bloqueante)
     runs-on: ubuntu-latest
 
     steps:
@@ -21,8 +22,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      # 1. SAST - Semgrep (Quality Gate BLOQUEANTE)
-      - name: SAST con Semgrep y Quality Gate Bloqueante
+      - name: Ejecutar Semgrep y evaluar Quality Gate
         run: |
           pip install --quiet semgrep
           semgrep --config p/javascript --config p/nodejs \
@@ -42,9 +42,29 @@ jobs:
           print("Quality Gate Bloqueante superado.")
           '
 
-      # 2. IaC / Contenedores - Checkov (Quality Gate AVISO)
-      - name: IaC con Checkov y Quality Gate de Aviso
+      - name: Guardar informe Semgrep
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep.json
+          if-no-files-found: warn
+
+  # 2. IaC / Contenedores - Checkov (Quality Gate AVISO)
+  iac-checkov:
+    name: IaC - Checkov (Quality Gate Aviso)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Ejecutar Checkov y evaluar Quality Gate
         run: |
           pip install --quiet checkov
           checkov -d . --framework dockerfile --skip-path defectdojo --output json > checkov.json || true
@@ -59,9 +79,21 @@ jobs:
               print(f"::warning::QUALITY GATE (AVISO): Checkov detectó {len(failed)} problemas en Dockerfile (umbral: {UMBRAL_AVISO}).")
           '
 
-      # 3. DAST - OWASP ZAP (Quality Gate AVISO)
-      - name: DAST con OWASP ZAP y Quality Gate de Aviso
+      - name: Guardar informe Checkov
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-report
+          path: checkov.json
+          if-no-files-found: warn
+
+  # 3. DAST - OWASP ZAP (Quality Gate AVISO)
+  dast-zap:
+    name: DAST - OWASP ZAP (Quality Gate Aviso)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ejecutar OWASP ZAP contra Juice Shop
         run: |
           chmod 777 "${{ github.workspace }}"
           docker run -d --name juice-shop -p 3000:3000 bkimminich/juice-shop
@@ -80,56 +112,64 @@ jobs:
               if len(high) > 0 or len(med) > 2:
                   print(f"::warning::QUALITY GATE (AVISO): ZAP detectó {len(high)} alertas High y {len(med)} Medium.")
           '
-      # Conservación de informes como artefactos
-      - name: Guardar informes como artefactos
+
+      - name: Guardar informe ZAP
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: security-reports
-          path: |
-            semgrep.json
-            checkov.json
-            zap.xml
+          name: zap-report
+          path: zap.xml
           if-no-files-found: warn
 
+  # 4. Importación a DefectDojo (ejecutado directamente en GitHub Actions)
   import-to-defectdojo:
     name: Importar Informes a DefectDojo
-    needs: security-scans
+    needs: [sast-semgrep, iac-checkov, dast-zap]
     if: always()
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
 
     steps:
       - name: Descargar artefactos de seguridad
         uses: actions/download-artifact@v4
         with:
-          name: security-reports
+          merge-multiple: true
 
       - name: Enviar resultados a DefectDojo API v2
-        shell: powershell
         env:
           DOJO_URL: ${{ secrets.DOJO_URL }}
           DOJO_TOKEN: ${{ secrets.DOJO_TOKEN }}
         run: |
-          $scans = @(
-            @{ file = "semgrep.json"; type = "Semgrep JSON Report" },
-            @{ file = "checkov.json"; type = "Checkov Scan" },
-            @{ file = "zap.xml";      type = "ZAP Scan" }
-          )
-          foreach ($s in $scans) {
-            if (Test-Path $s.file) {
-              Write-Host "Subiendo $($s.file) ($($s.type)) a DefectDojo..."
-              $code = curl.exe -s -o response.txt -w "%{http_code}" -X POST "$env:DOJO_URL/api/v2/import-scan/" `
-                -H "Authorization: Token $env:DOJO_TOKEN" `
-                -F "scan_type=$($s.type)" `
-                -F "file=@$($s.file)" `
-                -F "product_name=Juice Shop" `
-                -F "engagement_name=CI/CD Pipeline" `
-                -F "auto_create_context=true" `
-                -F "minimum_severity=Info"
-              Write-Host "HTTP Status: $code"
-              if ($code -ne "201") {
-                Get-Content response.txt
+          set -euo pipefail
+          DOJO_URL="${DOJO_URL%/}"
+
+          if [ -z "$DOJO_URL" ] || [ -z "$DOJO_TOKEN" ]; then
+            echo "::error::Faltan los secrets DOJO_URL o DOJO_TOKEN en GitHub."
+            exit 1
+          fi
+
+          upload_scan() {
+            local file="$1"
+            local scan_type="$2"
+            if [ -f "$file" ]; then
+              echo "Subiendo $file ($scan_type) a DefectDojo..."
+              code=$(curl -sS -o response.txt -w "%{http_code}" -X POST "$DOJO_URL/api/v2/import-scan/" \
+                -H "Authorization: Token $DOJO_TOKEN" \
+                -F "scan_type=$scan_type" \
+                -F "file=@$file" \
+                -F "product_name=Juice Shop" \
+                -F "engagement_name=CI/CD Pipeline" \
+                -F "auto_create_context=true" \
+                -F "minimum_severity=Info")
+              echo "HTTP Status: $code"
+              if [ "$code" != "201" ]; then
+                cat response.txt
                 exit 1
-              }
-            }
+              fi
+            else
+              echo "::warning::No se encontró $file, se omite la subida."
+            fi
           }
+
+          upload_scan "semgrep.json" "Semgrep JSON Report"
+          upload_scan "checkov.json" "Checkov Scan"
+          upload_scan "zap.xml" "ZAP Scan"
