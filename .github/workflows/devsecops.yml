@@ -156,6 +156,7 @@ jobs:
                 -H "Authorization: Token $DOJO_TOKEN" \
                 -F "scan_type=$scan_type" \
                 -F "file=@$file" \
+                -F "product_type_name=Research and Development" \
                 -F "product_name=Juice Shop" \
                 -F "engagement_name=CI/CD Pipeline" \
                 -F "auto_create_context=true" \
