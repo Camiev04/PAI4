@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
 
 jobs:
-  # 1. SAST - Semgrep (Quality Gate BLOQUEANTE)
+  # 1. SAST - Semgrep (Recolección y análisis)
   sast-semgrep:
-    name: SAST - Semgrep (Quality Gate Bloqueante)
+    name: SAST - Semgrep
     runs-on: ubuntu-latest
 
     steps:
@@ -22,24 +22,19 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Ejecutar Semgrep y evaluar Quality Gate
+      - name: Ejecutar Semgrep
         run: |
           pip install --quiet semgrep
           semgrep --config p/javascript --config p/nodejs \
             --exclude='node_modules' --exclude='frontend' --exclude='defectdojo' --exclude='test' \
             --json -o semgrep.json . || true
           python3 -c '
-          import json, sys
+          import json
           data = json.load(open("semgrep.json"))
           results = data.get("results", [])
           errors = [r for r in results if r.get("extra", {}).get("severity") == "ERROR"]
           warnings = [r for r in results if r.get("extra", {}).get("severity") == "WARNING"]
           print(f"[Semgrep SAST] Total: {len(results)} | Altas (ERROR): {len(errors)} | Medias (WARNING): {len(warnings)}")
-          UMBRAL_BLOQUEO = 10
-          if len(errors) > UMBRAL_BLOQUEO:
-              print(f"::error::QUALITY GATE BLOQUEANTE: {len(errors)} hallazgos altos superan el umbral ({UMBRAL_BLOQUEO}).")
-              sys.exit(1)
-          print("Quality Gate Bloqueante superado.")
           '
 
       - name: Guardar informe Semgrep
@@ -50,9 +45,9 @@ jobs:
           path: semgrep.json
           if-no-files-found: warn
 
-  # 2. IaC / Contenedores - Checkov (Quality Gate AVISO)
+  # 2. IaC / Contenedores - Checkov (Recolección y análisis)
   iac-checkov:
-    name: IaC - Checkov (Quality Gate Aviso)
+    name: IaC - Checkov
     runs-on: ubuntu-latest
 
     steps:
@@ -64,7 +59,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Ejecutar Checkov y evaluar Quality Gate
+      - name: Ejecutar Checkov
         run: |
           pip install --quiet checkov
           checkov -d . --framework dockerfile --skip-path defectdojo --output json > checkov.json || true
@@ -74,9 +69,6 @@ jobs:
           report = raw[0] if isinstance(raw, list) else raw
           failed = report.get("results", {}).get("failed_checks", [])
           print(f"[Checkov IaC] Controles fallidos en Dockerfile: {len(failed)}")
-          UMBRAL_AVISO = 2
-          if len(failed) > UMBRAL_AVISO:
-              print(f"::warning::QUALITY GATE (AVISO): Checkov detectó {len(failed)} problemas en Dockerfile (umbral: {UMBRAL_AVISO}).")
           '
 
       - name: Guardar informe Checkov
@@ -87,9 +79,9 @@ jobs:
           path: checkov.json
           if-no-files-found: warn
 
-  # 3. DAST - OWASP ZAP (Quality Gate AVISO)
+  # 3. DAST - OWASP ZAP (Recolección y análisis)
   dast-zap:
-    name: DAST - OWASP ZAP (Quality Gate Aviso)
+    name: DAST - OWASP ZAP
     runs-on: ubuntu-latest
 
     steps:
@@ -109,8 +101,6 @@ jobs:
               high = [a for a in alerts if a.findtext("riskcode") == "3"]
               med = [a for a in alerts if a.findtext("riskcode") == "2"]
               print(f"[OWASP ZAP DAST] Alertas totales: {len(alerts)} | High: {len(high)} | Medium: {len(med)}")
-              if len(high) > 0 or len(med) > 2:
-                  print(f"::warning::QUALITY GATE (AVISO): ZAP detectó {len(high)} alertas High y {len(med)} Medium.")
           '
 
       - name: Guardar informe ZAP
@@ -121,7 +111,7 @@ jobs:
           path: zap.xml
           if-no-files-found: warn
 
-  # 4. Importación a DefectDojo (ejecutado directamente en GitHub Actions)
+  # 4. Importación a DefectDojo
   import-to-defectdojo:
     name: Importar Informes a DefectDojo
     needs: [sast-semgrep, iac-checkov, dast-zap]
@@ -174,3 +164,61 @@ jobs:
           upload_scan "semgrep.json" "Semgrep JSON Report"
           upload_scan "checkov.json" "Checkov Scan"
           upload_scan "zap.xml" "ZAP Scan"
+
+  # 5. Quality Gate Final (Aviso + Bloqueante como último nodo del pipeline)
+  quality-gate:
+    name: Quality Gate Final (Aviso y Bloqueante)
+    needs: [sast-semgrep, iac-checkov, dast-zap, import-to-defectdojo]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar informes de seguridad
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Evaluar Quality Gates (Aviso y Bloqueante)
+        run: |
+          python3 -c '
+          import json, os, sys
+          import xml.etree.ElementTree as ET
+
+          # --- 1. QUALITY GATE AVISO: Checkov ---
+          if os.path.exists("checkov.json"):
+              raw = json.load(open("checkov.json"))
+              report = raw[0] if isinstance(raw, list) else raw
+              failed = report.get("results", {}).get("failed_checks", [])
+              UMBRAL_AVISO_CHECKOV = 2
+              if len(failed) > UMBRAL_AVISO_CHECKOV:
+                  print(f"::warning::QUALITY GATE (AVISO): Checkov detectó {len(failed)} problemas en Dockerfile (umbral: {UMBRAL_AVISO_CHECKOV}).")
+              else:
+                  print(f"[Checkov] Quality Gate Aviso superado ({len(failed)}/{UMBRAL_AVISO_CHECKOV}).")
+
+          # --- 2. QUALITY GATE AVISO: OWASP ZAP ---
+          if os.path.exists("zap.xml"):
+              tree = ET.parse("zap.xml")
+              alerts = tree.findall(".//alertitem")
+              high = [a for a in alerts if a.findtext("riskcode") == "3"]
+              med = [a for a in alerts if a.findtext("riskcode") == "2"]
+              if len(high) > 0 or len(med) > 2:
+                  print(f"::warning::QUALITY GATE (AVISO): ZAP detectó {len(high)} alertas High y {len(med)} Medium.")
+              else:
+                  print(f"[OWASP ZAP] Quality Gate Aviso superado (High: {len(high)}, Medium: {len(med)}).")
+
+          # --- 3. QUALITY GATE BLOQUEANTE: Semgrep ---
+          if not os.path.exists("semgrep.json"):
+              print("::error::QUALITY GATE BLOQUEANTE: No se encontró el informe semgrep.json para evaluar.")
+              sys.exit(1)
+
+          data = json.load(open("semgrep.json"))
+          results = data.get("results", [])
+          errors = [r for r in results if r.get("extra", {}).get("severity") == "ERROR"]
+          UMBRAL_BLOQUEO = 10
+
+          if len(errors) > UMBRAL_BLOQUEO:
+              print(f"::error::QUALITY GATE BLOQUEANTE: {len(errors)} hallazgos altos superan el umbral ({UMBRAL_BLOQUEO}).")
+              sys.exit(1)
+
+          print(f"[Semgrep] Quality Gate Bloqueante superado ({len(errors)}/{UMBRAL_BLOQUEO} hallazgos altos).")
+          '
