@@ -1,3 +1,98 @@
+# PAI 4 – Pipeline DevSecOps sobre OWASP Juice Shop
+
+> **Nota:** esta sección describe el proyecto PAI 4 de la asignatura de Seguridad
+> (SSI). A continuación se mantiene, sin cambios, el README original de OWASP
+> Juice Shop.
+
+Este repositorio es un fork de [OWASP Juice Shop](https://github.com/juice-shop/juice-shop),
+una aplicación web **deliberadamente vulnerable**. Sobre ella se ha montado un
+pipeline DevSecOps en GitHub Actions que analiza el proyecto con varias
+herramientas de seguridad, centraliza los hallazgos en DefectDojo y aplica
+*Quality Gates* de aviso y bloqueantes.
+
+> ⚠️ Las vulnerabilidades de Juice Shop (retos, rutas, claves, etc.) son
+> intencionadas y forman parte del proyecto: no se corrigen. No expongas la
+> aplicación a Internet.
+
+### Contenido añadido para el PAI 4
+
+| Ruta | Descripción |
+|------|-------------|
+| [`.github/workflows/devsecops.yml`](.github/workflows/devsecops.yml) | Pipeline DevSecOps (SAST, IaC, DAST, DefectDojo y Quality Gates). |
+| [`defectdojo/docker-compose.yml`](defectdojo/docker-compose.yml) | Despliegue de DefectDojo con Docker Compose para recibir los informes. |
+| [`docs/diagramas.md`](docs/diagramas.md) | Diagramas del pipeline y del flujo de gestión de vulnerabilidades. |
+
+### Cómo arrancarlo
+
+**Juice Shop desde el código fuente** (Node.js 22 – 26):
+
+```bash
+npm install   # instala dependencias y compila frontend y servidor
+npm start     # http://localhost:3000
+```
+
+**Juice Shop con Docker:**
+
+```bash
+docker build -t juice-shop-pai4 .
+docker run --rm -p 3000:3000 juice-shop-pai4   # http://localhost:3000
+```
+
+**DefectDojo (para recibir los informes del pipeline):**
+
+```bash
+cd defectdojo
+docker compose up -d                                       # http://localhost:8080
+docker compose logs initializer | grep "Admin password:"   # contraseña inicial de admin
+```
+
+El pipeline se ejecuta en runners de GitHub (`ubuntu-latest`), así que la
+instancia de DefectDojo tiene que ser accesible desde Internet en la URL
+configurada en el secret `DOJO_URL`.
+
+**Lint y tests:**
+
+```bash
+npm run lint
+npm run test:server
+npm run test:api
+```
+
+### Qué hace el pipeline
+
+Se ejecuta en cada *push* y *pull request* a `main`/`master` y también de forma
+manual (`workflow_dispatch`).
+
+```text
+sast-semgrep ─┐
+iac-checkov  ─┼──> import-to-defectdojo ──> quality-gate
+dast-zap     ─┘
+```
+
+1. **SAST – Semgrep:** análisis estático del backend con los rulesets
+   `p/javascript` y `p/nodejs` (excluye `node_modules`, `frontend`,
+   `defectdojo` y `test`). Genera `semgrep.json`.
+2. **IaC – Checkov:** revisión del `Dockerfile`. Genera `checkov.json`.
+3. **DAST – OWASP ZAP:** arranca la imagen `bkimminich/juice-shop` y lanza
+   `zap-baseline.py` contra ella. Genera `zap.xml`.
+4. **Importación a DefectDojo:** sube los tres informes a la API v2
+   (`/api/v2/import-scan/`) en el producto *Juice Shop*, engagement
+   *CI/CD Pipeline*. Necesita los secrets `DOJO_URL` y `DOJO_TOKEN`.
+5. **Quality Gate final:**
+
+   | Herramienta | Tipo | Condición |
+   |-------------|------|-----------|
+   | Checkov | Aviso (`::warning::`) | más de 2 controles fallidos |
+   | OWASP ZAP | Aviso (`::warning::`) | alguna alerta High o más de 2 Medium |
+   | Semgrep | **Bloqueante** (falla el pipeline) | más de 10 hallazgos de severidad `ERROR`, o falta `semgrep.json` |
+
+Los tres escaneos se ejecutan en paralelo y no fallan por sus hallazgos; la
+importación y el Quality Gate se ejecutan siempre (`if: always()`). Cada
+informe queda además disponible como artefacto del *run* (`semgrep-report`,
+`checkov-report`, `zap-report`).
+
+---
+
 # ![Juice Shop Logo](https://raw.githubusercontent.com/juice-shop/juice-shop/master/frontend/src/assets/public/images/JuiceShop_Logo_100px.png) OWASP Juice Shop
 
 [![OWASP Flagship](https://img.shields.io/badge/owasp-flagship%20project-48A646.svg)](https://owasp.org/projects/#sec-flagships)

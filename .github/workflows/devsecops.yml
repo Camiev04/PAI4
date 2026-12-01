@@ -1,5 +1,39 @@
+# =============================================================================
+# PAI 4 - Pipeline DevSecOps sobre OWASP Juice Shop
+# =============================================================================
+#
+# Flujo general:
+#
+#   sast-semgrep ─┐
+#   iac-checkov  ─┼──> import-to-defectdojo ──> quality-gate
+#   dast-zap     ─┘
+#
+#   1-3. Tres escaneos independientes que se ejecutan EN PARALELO. Cada uno
+#        genera un informe y lo sube como artefacto. Ninguno falla el job por
+#        sus hallazgos (los comandos de escaneo terminan en "|| true").
+#   4.   Importación de los tres informes a DefectDojo (API v2). Se ejecuta
+#        siempre (if: always()), aunque algún escaneo haya fallado.
+#   5.   Quality Gate final, último nodo del pipeline:
+#          - Checkov  -> AVISO      (::warning:: si > 2 controles fallidos)
+#          - ZAP      -> AVISO      (::warning:: si High > 0 o Medium > 2)
+#          - Semgrep  -> BLOQUEANTE (exit 1 si hay > 10 hallazgos ERROR o
+#                                    si falta semgrep.json)
+#
+# Secrets necesarios en el repositorio (Settings > Secrets and variables):
+#   - DOJO_URL   : URL base de la instancia de DefectDojo (se admite con o sin
+#                  "/" final; el script la normaliza).
+#   - DOJO_TOKEN : token de API v2 de un usuario de DefectDojo.
+#
+# Artefactos generados: semgrep-report (semgrep.json), checkov-report
+# (checkov.json) y zap-report (zap.xml).
+# =============================================================================
+
 name: DevSecOps CI/CD Pipeline
 
+# -----------------------------------------------------------------------------
+# Disparadores: push y PR sobre main/master, y ejecución manual desde la
+# pestaña Actions (workflow_dispatch).
+# -----------------------------------------------------------------------------
 on:
   push:
     branches: [ main, master ]
@@ -8,7 +42,14 @@ on:
   workflow_dispatch:
 
 jobs:
+  # ===========================================================================
   # 1. SAST - Semgrep (Recolección y análisis)
+  # ---------------------------------------------------------------------------
+  # Análisis estático del código del servidor con los rulesets p/javascript y
+  # p/nodejs. Se excluyen node_modules, frontend, defectdojo y test para
+  # centrar el análisis en el backend. Muestra un resumen por severidad y
+  # guarda semgrep.json como artefacto.
+  # ===========================================================================
   sast-semgrep:
     name: SAST - Semgrep
     runs-on: ubuntu-latest
@@ -22,6 +63,8 @@ jobs:
         with:
           python-version: '3.11'
 
+      # Instala Semgrep, genera semgrep.json (sin fallar el job aunque haya
+      # hallazgos) e imprime un resumen: total, ERROR (altas) y WARNING (medias).
       - name: Ejecutar Semgrep
         run: |
           pip install --quiet semgrep
@@ -37,6 +80,8 @@ jobs:
           print(f"[Semgrep SAST] Total: {len(results)} | Altas (ERROR): {len(errors)} | Medias (WARNING): {len(warnings)}")
           '
 
+      # Se sube siempre (if: always()) para que DefectDojo y el Quality Gate
+      # dispongan del informe aunque el paso anterior falle.
       - name: Guardar informe Semgrep
         if: always()
         uses: actions/upload-artifact@v4
@@ -45,7 +90,13 @@ jobs:
           path: semgrep.json
           if-no-files-found: warn
 
+  # ===========================================================================
   # 2. IaC / Contenedores - Checkov (Recolección y análisis)
+  # ---------------------------------------------------------------------------
+  # Revisa el Dockerfile del repositorio (framework "dockerfile") buscando
+  # malas prácticas de contenedores. Se omite la carpeta defectdojo. Guarda
+  # checkov.json como artefacto.
+  # ===========================================================================
   iac-checkov:
     name: IaC - Checkov
     runs-on: ubuntu-latest
@@ -59,6 +110,8 @@ jobs:
         with:
           python-version: '3.11'
 
+      # Instala Checkov, genera checkov.json (sin fallar el job) e imprime el
+      # número de controles fallidos sobre el Dockerfile.
       - name: Ejecutar Checkov
         run: |
           pip install --quiet checkov
@@ -79,12 +132,22 @@ jobs:
           path: checkov.json
           if-no-files-found: warn
 
+  # ===========================================================================
   # 3. DAST - OWASP ZAP (Recolección y análisis)
+  # ---------------------------------------------------------------------------
+  # Levanta la imagen pública bkimminich/juice-shop en el puerto 3000, espera
+  # a que responda (máx. 120 s) y lanza zap-baseline.py contra ella. El
+  # informe se escribe en el workspace (montado en /zap/wrk) como zap.xml.
+  # No necesita checkout: no analiza el código, sino la app en ejecución.
+  # ===========================================================================
   dast-zap:
     name: DAST - OWASP ZAP
     runs-on: ubuntu-latest
 
     steps:
+      # chmod 777 permite que el contenedor de ZAP (usuario no root) escriba
+      # zap.xml en el workspace montado. "-I" evita que ZAP devuelva código de
+      # error por los avisos encontrados.
       - name: Ejecutar OWASP ZAP contra Juice Shop
         run: |
           chmod 777 "${{ github.workspace }}"
@@ -111,7 +174,15 @@ jobs:
           path: zap.xml
           if-no-files-found: warn
 
+  # ===========================================================================
   # 4. Importación a DefectDojo
+  # ---------------------------------------------------------------------------
+  # Espera a los tres escaneos y se ejecuta siempre (if: always()). Descarga
+  # los artefactos en el mismo directorio (merge-multiple) y los sube a
+  # /api/v2/import-scan/ creando, si no existen, el Product Type, el Product
+  # "Juice Shop" y el Engagement "CI/CD Pipeline" (auto_create_context).
+  # Falla si faltan los secrets o si DefectDojo no responde 201 Created.
+  # ===========================================================================
   import-to-defectdojo:
     name: Importar Informes a DefectDojo
     needs: [sast-semgrep, iac-checkov, dast-zap]
@@ -124,6 +195,8 @@ jobs:
         with:
           merge-multiple: true
 
+      # upload_scan <fichero> <scan_type>: si el informe no existe solo emite
+      # un ::warning:: y continúa con el siguiente.
       - name: Enviar resultados a DefectDojo API v2
         env:
           DOJO_URL: ${{ secrets.DOJO_URL }}
@@ -165,7 +238,17 @@ jobs:
           upload_scan "checkov.json" "Checkov Scan"
           upload_scan "zap.xml" "ZAP Scan"
 
+  # ===========================================================================
   # 5. Quality Gate Final (Aviso + Bloqueante como último nodo del pipeline)
+  # ---------------------------------------------------------------------------
+  # Se ejecuta siempre, tras la importación, y evalúa los informes:
+  #   - Checkov (AVISO):      ::warning:: si failed_checks > 2.
+  #   - OWASP ZAP (AVISO):    ::warning:: si High (riskcode 3) > 0
+  #                           o Medium (riskcode 2) > 2.
+  #   - Semgrep (BLOQUEANTE): exit 1 si falta semgrep.json o si los hallazgos
+  #                           de severidad ERROR superan 10.
+  # Los avisos no detienen el pipeline; solo Semgrep puede marcarlo en rojo.
+  # ===========================================================================
   quality-gate:
     name: Quality Gate Final (Aviso y Bloqueante)
     needs: [sast-semgrep, iac-checkov, dast-zap, import-to-defectdojo]

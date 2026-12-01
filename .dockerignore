@@ -31,3 +31,17 @@ scripts/
 terraform/
 test/
 vagrant/
+
+# PAI 4 - DevSecOps: no meter en la imagen secretos, credenciales del runner,
+# notas personales, informes de escaneo locales ni DefectDojo/docs.
+.env
+.env.*
+.vscode/
+actions-runner/
+seguimiento/
+defectdojo/
+docs/
+semgrep.json
+checkov.json
+zap.xml
+response.txt
